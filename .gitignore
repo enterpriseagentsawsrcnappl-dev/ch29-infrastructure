@@ -1,0 +1,27 @@
+# Terraform state, plans and local provider cache: never commit these
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+tfplan
+crash.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+# Local secret values for variables: never commit
+secrets.auto.tfvars
+*.secret.tfvars
+
+# Python tests
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+.coverage
+*.py[cod]
+*.egg-info/
+htmlcov/
+.env
+.env.*
+!.env.example

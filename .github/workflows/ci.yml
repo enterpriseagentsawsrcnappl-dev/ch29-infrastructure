@@ -1,0 +1,239 @@
+# Pipeline: validate, test, scan, plan, staged deploy with manual approval before production.
+# Shown as a file for review. It has not been run from this repository.
+#
+# Repository settings this file relies on (set in GitHub, not in code):
+#   variables: TF_STATE_BUCKET, APP_IMAGE_REPO (ECR repository URL without a tag)
+#   secrets:   AWS_PLAN_ROLE_ARN (read-only), AWS_DEPLOY_ROLE_ARN (apply), both trusted via OIDC
+#   environments: dev (optional reviewers), production (REQUIRED reviewers = manual approval)
+name: ci-cd
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: infra-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TF_VERSION: "1.9.8"
+  AWS_REGION: ap-south-1
+
+jobs:
+  validate:
+    name: Format and validate Terraform
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+      - name: Check format, init without backend, validate
+        run: bash scripts/check_terraform.sh
+
+  test:
+    name: Unit tests (no cloud credentials)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test requirements
+        run: python -m pip install -r requirements-test.txt
+      - name: Run unit tests
+        run: python -m pytest -q -p no:cacheprovider tests/unit
+
+  scan-config:
+    name: Scan Terraform for critical misconfigurations
+    needs: [validate, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Trivy config scan (blocks on CRITICAL)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: config
+          scan-ref: terraform
+          severity: CRITICAL
+          exit-code: "1"
+
+  scan-image:
+    name: Scan agent API image (blocks on CRITICAL)
+    needs: [validate, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Log in to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Trivy image scan (blocks on CRITICAL, fails closed if the image is missing)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ vars.APP_IMAGE_REPO }}:${{ github.sha }}
+          severity: CRITICAL
+          exit-code: "1"
+          ignore-unfixed: true
+
+  plan-dev:
+    name: Plan dev
+    needs: [scan-config, scan-image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Init and plan
+        working-directory: terraform
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=dev/terraform.tfstate" \
+            -backend-config="region=${{ env.AWS_REGION }}" \
+            -backend-config="encrypt=true" \
+            -backend-config="use_lockfile=true"
+          terraform plan -input=false -lock=true \
+            -var-file=environments/dev.tfvars \
+            -var="image_tag=${{ github.sha }}" \
+            -out=tfplan
+          terraform show -no-color tfplan > plan.txt
+      - name: Save plan for review and apply
+        uses: actions/upload-artifact@v4
+        with:
+          name: dev-plan
+          path: |
+            terraform/tfplan
+            terraform/plan.txt
+          retention-days: 7
+
+  deploy-dev:
+    name: Deploy dev (saved plan only)
+    needs: plan-dev
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: dev
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: dev-plan
+          path: terraform
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Init and apply the reviewed plan
+        working-directory: terraform
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=dev/terraform.tfstate" \
+            -backend-config="region=${{ env.AWS_REGION }}" \
+            -backend-config="encrypt=true" \
+            -backend-config="use_lockfile=true"
+          terraform apply -input=false tfplan
+
+  plan-prod:
+    name: Plan prod (for the approver to review)
+    needs: deploy-dev
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Init and plan
+        working-directory: terraform
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=prod/terraform.tfstate" \
+            -backend-config="region=${{ env.AWS_REGION }}" \
+            -backend-config="encrypt=true" \
+            -backend-config="use_lockfile=true"
+          terraform plan -input=false -lock=true \
+            -var-file=environments/prod.tfvars \
+            -var="image_tag=${{ github.sha }}" \
+            -out=tfplan
+          terraform show -no-color tfplan > plan.txt
+      - name: Save plan for review and apply
+        uses: actions/upload-artifact@v4
+        with:
+          name: prod-plan
+          path: |
+            terraform/tfplan
+            terraform/plan.txt
+          retention-days: 7
+
+  deploy-prod:
+    name: Deploy prod (manual approval required)
+    needs: plan-prod
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # The production environment has required reviewers. The job waits for approval before it starts.
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: prod-plan
+          path: terraform
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Init and apply the approved plan
+        working-directory: terraform
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=prod/terraform.tfstate" \
+            -backend-config="region=${{ env.AWS_REGION }}" \
+            -backend-config="encrypt=true" \
+            -backend-config="use_lockfile=true"
+          terraform apply -input=false tfplan
