@@ -48,6 +48,5 @@ flowchart LR
 
 ## Not yet in the scaffold
 
-The PRD lists Aurora PostgreSQL, ElastiCache, S3, SQS and EventBridge, Cognito, an ALB with WAF, and flow logs.
-These are not implemented here. Add them as separate modules, each with its own tests. VPC endpoints are needed before
-the private tasks can reach AWS APIs, because the route table has no internet path.
+Aurora PostgreSQL, S3, SQS, Cognito, an ALB with WAF, VPC endpoints, flow logs and CloudWatch dashboards are now modules
+(see the table above). Still not implemented: ElastiCache and EventBridge.

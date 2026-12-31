@@ -26,7 +26,7 @@ resource "aws_ecs_cluster" "this" {
   }
 }
 
-# Execution role: pulls the image and reads exactly one secret.
+# Execution role: pulls the image and reads exactly two secrets (app config and the database credentials).
 resource "aws_iam_role" "execution" {
   name               = "${var.name_prefix}-ecs-execution"
   assume_role_policy = data.aws_iam_policy_document.ecs_tasks_assume.json
@@ -40,7 +40,7 @@ resource "aws_iam_role_policy_attachment" "execution" {
 data "aws_iam_policy_document" "execution_secret" {
   statement {
     actions   = ["secretsmanager:GetSecretValue"]
-    resources = [var.secret_arn]
+    resources = [var.secret_arn, var.database_secret_arn]
   }
 
   statement {
@@ -50,28 +50,77 @@ data "aws_iam_policy_document" "execution_secret" {
 }
 
 resource "aws_iam_role_policy" "execution_secret" {
-  name   = "read-app-config"
+  name   = "read-app-and-database-secrets"
   role   = aws_iam_role.execution.id
   policy = data.aws_iam_policy_document.execution_secret.json
 }
 
-# Task role: no attached policies. The API has no AWS permissions until a component needs one.
+# Task role: the API's own AWS permissions, limited to one bucket, one queue and the platform key.
 resource "aws_iam_role" "task" {
   name               = "${var.name_prefix}-agent-api-task"
   assume_role_policy = data.aws_iam_policy_document.ecs_tasks_assume.json
 }
 
+data "aws_iam_policy_document" "task_data" {
+  statement {
+    sid       = "ArtifactObjects"
+    actions   = ["s3:GetObject", "s3:PutObject"]
+    resources = ["${var.bucket_arn}/*"]
+  }
+
+  statement {
+    sid       = "ArtifactBucketList"
+    actions   = ["s3:ListBucket"]
+    resources = [var.bucket_arn]
+  }
+
+  statement {
+    sid       = "EventsQueue"
+    actions   = ["sqs:SendMessage", "sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"]
+    resources = [var.queue_arn]
+  }
+
+  statement {
+    sid       = "PlatformKey"
+    actions   = ["kms:Decrypt", "kms:GenerateDataKey"]
+    resources = [var.kms_key_arn]
+  }
+}
+
+resource "aws_iam_role_policy" "task_data" {
+  name   = "artifacts-events-and-key"
+  role   = aws_iam_role.task.id
+  policy = data.aws_iam_policy_document.task_data.json
+}
+
+# Inbound only from the load balancer on the API port. Outbound only HTTPS inside the VPC and PostgreSQL to Aurora.
 resource "aws_security_group" "api" {
   name        = "${var.name_prefix}-agent-api"
-  description = "Agent API tasks: no inbound rules; HTTPS egress inside the VPC only"
+  description = "Agent API tasks: inbound from the load balancer only; outbound to VPC endpoints and Aurora only"
   vpc_id      = var.vpc_id
 
+  ingress {
+    description     = "API port from the load balancer only"
+    from_port       = var.container_port
+    to_port         = var.container_port
+    protocol        = "tcp"
+    security_groups = [var.alb_security_group_id]
+  }
+
   egress {
-    description = "HTTPS within the VPC (for VPC endpoints)"
+    description = "HTTPS within the VPC (VPC endpoints)"
     from_port   = 443
     to_port     = 443
     protocol    = "tcp"
     cidr_blocks = [var.vpc_cidr]
+  }
+
+  egress {
+    description     = "PostgreSQL to Aurora only"
+    from_port       = 5432
+    to_port         = 5432
+    protocol        = "tcp"
+    security_groups = [var.database_security_group_id]
   }
 }
 
@@ -96,10 +145,20 @@ resource "aws_ecs_task_definition" "api" {
       essential              = true
       readonlyRootFilesystem = true
       user                   = "10001"
+      portMappings = [
+        {
+          containerPort = var.container_port
+          protocol      = "tcp"
+        }
+      ]
       secrets = [
         {
           name      = "APP_CONFIG"
           valueFrom = var.secret_arn
+        },
+        {
+          name      = "DB_CREDENTIALS"
+          valueFrom = var.database_secret_arn
         }
       ]
       logConfiguration = {
@@ -131,6 +190,19 @@ resource "aws_ecs_service" "api" {
     security_groups  = [aws_security_group.api.id]
     assign_public_ip = false
   }
+
+  # Registered only when the load balancer has a listener. Without a certificate the service has no route in.
+  dynamic "load_balancer" {
+    for_each = var.load_balancer_enabled ? [1] : []
+
+    content {
+      target_group_arn = var.target_group_arn
+      container_name   = "agent-api"
+      container_port   = var.container_port
+    }
+  }
+
+  health_check_grace_period_seconds = var.load_balancer_enabled ? 30 : null
 }
 
 resource "aws_cloudwatch_metric_alarm" "cpu_high" {

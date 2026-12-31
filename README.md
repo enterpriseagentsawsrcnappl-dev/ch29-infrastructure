@@ -2,8 +2,9 @@
 
 Chapter 29 of Volume 7. This project is infrastructure as code for the agent platform, not a Python API. It contains:
 
-- `terraform/`: an AWS stack (VPC, private subnets, ECR, ECS Fargate, Secrets Manager, KMS, CloudWatch) with separate
-  `environments/dev.tfvars` and `environments/prod.tfvars`.
+- `terraform/`: an AWS stack with separate `environments/dev.tfvars` and `environments/prod.tfvars`. It covers the VPC
+  (public, private and database subnets, flow logs), VPC endpoints, ECR, ECS Fargate behind an ALB with AWS WAF, Aurora
+  PostgreSQL, S3, SQS, Cognito, Secrets Manager, KMS and CloudWatch dashboards. Each area is a module under `terraform/modules/`.
 - `.github/workflows/ci.yml`: validate, unit tests, Trivy scans that block on CRITICAL findings, saved plans, staged
   deploy to dev, then prod behind a `production` environment with required reviewers. The file is shown for review; it is not run from here.
 - `scripts/check_terraform.sh`: format check, `init -backend=false`, validate.
@@ -19,7 +20,10 @@ PRD: [PRD-CH29-INFRASTRUCTURE.md](../../../PRDs/PRD-CH29-INFRASTRUCTURE.md)
   resource types. The monorepo's `azure/` Bicep reference (`prd-repos/ch29-infrastructure/azure`) is a separate,
   labelled deliverable and is not copied here. PRD requirement 5 is met by that separate deliverable.
 - **No Docker Compose.** There is no application container and no database to run locally, so `docker-compose.yml` is not included.
-- **No port.** The stack has no inbound listener. The task security group allows no ingress.
+- **One public door.** The ALB is the only internet-facing resource. It sits behind WAF and redirects HTTP to HTTPS. The
+  API tasks accept traffic only from the ALB security group, and the database accepts only from the API tasks.
+- **No NAT.** Private subnets have no internet route. Tasks reach AWS through VPC endpoints (S3 gateway; ECR, logs, Secrets
+  Manager, KMS, SQS and STS interface endpoints).
 - **No Python app layout.** There is no `app/`, `main.py` or FastAPI service, so the conventions' app layout and coverage target do not apply.
   The Python files are tests only.
 - **Synthetic values only.** CIDRs, names and tags are examples. The account, state bucket and role ARNs are set in GitHub, never in code.
@@ -33,6 +37,7 @@ PRD: [PRD-CH29-INFRASTRUCTURE.md](../../../PRDs/PRD-CH29-INFRASTRUCTURE.md)
 | FR3 scan images, block on critical | `ci.yml` jobs `scan-image` and `scan-config` (Trivy, `exit-code: 1`, `severity: CRITICAL`) |
 | FR4 staged deploy, manual approval before prod | `ci.yml` jobs `deploy-dev` then `plan-prod` then `deploy-prod` (`environment: production`) |
 | FR5 Azure Bicep kept separate | Not included here (see Scope decisions) |
+| PRD section 4 services | Aurora (`modules/database`), S3 (`modules/storage`), SQS (`modules/messaging`), Cognito (`modules/identity`), ALB and WAF (`modules/edge`), VPC endpoints (`modules/vpc_endpoints`), flow logs (`modules/network`), CloudWatch dashboards (`modules/observability`) |
 
 ## Acceptance criteria
 
@@ -52,9 +57,11 @@ ch29-infrastructure/
     versions.tf providers.tf variables.tf main.tf outputs.tf
     .terraform.lock.hcl
     environments/dev.tfvars  environments/prod.tfvars
-    modules/network  modules/registry  modules/runtime
+    modules/network  modules/vpc_endpoints  modules/registry  modules/runtime
+    modules/edge  modules/storage  modules/messaging  modules/database
+    modules/identity  modules/observability
   scripts/check_terraform.sh  scripts/rollback.sh
-  tests/unit/conftest.py  test_terraform.py  test_workflow.py  test_scripts.py
+  tests/unit/conftest.py  test_terraform.py  test_modules.py  test_workflow.py  test_scripts.py
   docs/architecture.md  docs/request-flow.md  docs/runbook.md
   pytest.ini  requirements-test.txt  .gitignore
 ```
@@ -91,11 +98,11 @@ None. This project has no HTTP API, MCP server or port. Its interfaces are the w
 
 ## Test results (measured)
 
-- Unit tests: **41 collected, 41 passed**, run with the local Python 3.12 venv (`pytest 8.4.1`).
+- Unit tests: **85 collected, 85 passed**, run with the local Python 3.12 venv (`pytest 8.4.1`).
 - Coverage: not applicable. There is no `app/` package. The tests are static checks on the IaC files, so line coverage of
   Terraform is not measured.
 - `terraform fmt -check -recursive`: passed.
-- `terraform init -backend=false` and `terraform validate`: passed, with Terraform 1.17.3 installed locally. The pipeline pins Terraform 1.9.8, which was not tested here.
+- `terraform init -backend=false` and `terraform validate`: passed, with Terraform 1.17.3 installed locally (AWS provider 5.100.0, locked). The pipeline pins Terraform 1.9.8, which was not tested here.
 - `docker compose`: not needed for this project.
 
 ## Not exercised
@@ -104,8 +111,11 @@ None. This project has no HTTP API, MCP server or port. Its interfaces are the w
 - The Trivy scans (config and image) and the ECR image scan. No image is built in this repository.
 - The GitHub Actions run, the OIDC roles and the `production` approval gate. The workflow is validated as a file only.
 - The rollback against a live environment.
-- Not implemented from the PRD: Aurora PostgreSQL, ElastiCache, S3, SQS, EventBridge, Cognito, the ALB and WAF, VPC endpoints,
-  flow logs, and the CloudWatch dashboards. `terraform/README.md` and `terraform/modules/compute/README.md` list the next steps. The PRD's production-readiness claim is not made here.
+- Still not done from the PRD: ElastiCache and EventBridge. Neither is in the stack.
+- Not checked for real: the CloudWatch dashboard renders, the Cognito and WAF rules take effect, and the Aurora failover. These need an account.
+- The ALB has no HTTPS listener until `certificate_arn` is set. Until then the service has no route in, by design.
+- Aurora engine version `16.6` and the instance classes are not checked against the region's availability.
+- The production-readiness claim is not made here.
 
 ## Check My Understanding
 
@@ -121,14 +131,14 @@ None. This project has no HTTP API, MCP server or port. Its interfaces are the w
 4. **Why is `image_tag` not in the tfvars files?**
    It is the commit SHA, which changes on each build. Keeping it out of the files means a plan always names the image being released, and the validation rejects `latest`. The test allows this one variable to be absent from the var files (`PIPELINE_VARIABLES`).
 
-5. **The task security group has no ingress rule. Does that mean the API is unreachable?**
-   It is unreachable from outside the VPC, which is the intended default (deny by default). Traffic from a load balancer or other private client needs an ingress rule added later, with the source as a security group, not `0.0.0.0/0`. The test `test_no_ingress_and_no_public_addresses` blocks the open-CIDR case.
+5. **Can the API be reached from the internet?**
+   Only through the load balancer, which sits behind WAF and redirects HTTP to HTTPS. The task security group accepts traffic from the load balancer's security group on the API port, not from `0.0.0.0/0`. The test `test_public_ingress_exists_only_on_the_load_balancer` enforces this.
 
 6. **Why can the rollback script not run `terraform apply` on its own?**
    It plans first and only applies with `--apply`. It also checks that the old tag exists in ECR, because an unknown tag would fail at task start. The default is a dry run so a rollback is always a deliberate second command.
 
-7. **Why does the task role have no policies attached?**
-   Deny by default: the API gets no AWS permissions until a component needs one. The execution role is separate and can read exactly one secret and decrypt with one KMS key. Keeping the two roles apart limits what a compromised container can do.
+7. **What can the task role do?**
+   Only what the API needs: read and write objects in one bucket, send and receive on one queue, and use the platform KMS key. The execution role is separate and reads two secrets (app config and the database credentials). Keeping the two roles apart limits what a compromised container can do.
 
 8. **What does the GitHub `production` environment setting add that the YAML cannot?**
    The YAML sets `environment: production`, but GitHub enforces the required reviewers, which are set in repository settings. The job does not start until someone approves it. The file cannot enforce this alone, which is why `docs/runbook.md` lists it as a setup step.

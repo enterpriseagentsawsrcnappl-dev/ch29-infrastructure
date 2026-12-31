@@ -91,12 +91,27 @@ def test_default_security_group_has_no_rules(tf_files):
     assert not re.search(r"\b(ingress|egress)\s*\{", m.group(1))
 
 
-def test_no_ingress_and_no_public_addresses(tf_files):
-    combined = _all_tf(tf_files)
-    assert "0.0.0.0/0" not in combined
-    assert "::/0" not in combined
-    assert not re.search(r"^\s*ingress\s*\{", tf_files["terraform/modules/runtime/main.tf"], re.M)
-    assert re.search(r"assign_public_ip\s*=\s*false", tf_files["terraform/modules/runtime/main.tf"])
+def test_public_ingress_exists_only_on_the_load_balancer(tf_files):
+    # The ALB is the single public front door, behind WAF. Every other security group is private.
+    assert "::/0" not in _all_tf(tf_files)
+    # The only other 0.0.0.0/0 is the public subnet's default route to the internet gateway (a route, not a rule).
+    for path, text in tf_files.items():
+        if "0.0.0.0/0" in text:
+            assert path in ("terraform/modules/edge/main.tf", "terraform/modules/network/main.tf"), path
+    net = tf_files["terraform/modules/network/main.tf"]
+    assert re.search(r'route\s*\{\s*cidr_block\s*=\s*"0\.0\.0\.0/0"\s*gateway_id', net)
+    edge = tf_files["terraform/modules/edge/main.tf"]
+    public_ports = set(re.findall(r'from_port\s*=\s*(\d+)\s*\n[^}]*cidr_blocks\s*=\s*\["0\.0\.0\.0/0"\]', edge))
+    assert public_ports == {"443", "80"}
+
+
+def test_api_tasks_accept_traffic_only_from_the_load_balancer(tf_files):
+    runtime = tf_files["terraform/modules/runtime/main.tf"]
+    ingress = re.findall(r"ingress\s*\{(.*?)\n  \}", runtime, re.S)
+    assert len(ingress) == 1
+    assert "security_groups = [var.alb_security_group_id]" in ingress[0]
+    assert "cidr_blocks" not in ingress[0]
+    assert re.search(r"assign_public_ip\s*=\s*false", runtime)
     assert re.search(r"map_public_ip_on_launch\s*=\s*false", tf_files["terraform/modules/network/main.tf"])
 
 
@@ -109,15 +124,15 @@ def test_task_container_is_hardened(tf_files):
 
 def test_task_image_is_pinned_to_the_deploy_tag(tf_files):
     text = tf_files["terraform/main.tf"]
-    assert 'image_uri          = "${module.registry.repository_url}:${var.image_tag}"' in text
+    assert re.search(r'image_uri\s*=\s*"\$\{module\.registry\.repository_url\}:\$\{var\.image_tag\}"', text)
 
 
-def test_execution_role_reads_one_secret_only(tf_files):
+def test_execution_role_reads_only_the_app_and_database_secrets(tf_files):
     text = tf_files["terraform/modules/runtime/main.tf"]
     assert "secretsmanager:GetSecretValue" in text
-    assert re.search(r"resources\s*=\s*\[var\.secret_arn\]", text)
-    assert "task_role_arn            = aws_iam_role.task.arn" in text
-    assert "aws_iam_role_policy_attachment\" \"task" not in text  # task role has no managed policies
+    assert re.search(r"resources\s*=\s*\[var\.secret_arn, var\.database_secret_arn\]", text)
+    assert re.search(r"task_role_arn\s*=\s*aws_iam_role\.task\.arn", text)
+    assert not re.search(r'aws_iam_role_policy_attachment"\s+"task"', text)  # no managed policies on the task role
 
 
 def test_secret_container_is_created_but_no_value_is_stored(tf_files):
@@ -146,7 +161,8 @@ def test_no_hardcoded_credentials_or_state_files(root, tf_files):
         r"ghp_[A-Za-z0-9]{20,}",
         r"github_pat_[A-Za-z0-9_]{20,}",
         r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
-        r'(?i)(password|passwd|token|api_key|secret_key)\s*[=:]\s*"[^"]{6,}"',
+        # Long quoted values only. Duration units such as "minutes" are not secrets.
+        r'(?i)(password|passwd|token|api_key|secret_key)\s*[=:]\s*"(?!minutes|hours|days|seconds)[^"]{6,}"',
     ]
     texts = list(tf_files.values())
     texts += [p.read_text(encoding="utf-8") for p in ENV_FILES.values()]

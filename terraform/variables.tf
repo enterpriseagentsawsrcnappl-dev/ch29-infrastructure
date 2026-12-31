@@ -51,7 +51,39 @@ variable "keep_image_count" {
 
 variable "log_retention_days" {
   type        = number
-  description = "CloudWatch log retention in days."
+  description = "CloudWatch log retention in days (applies to application, flow and WAF logs)."
+}
+
+variable "container_port" {
+  type        = number
+  description = "Port the API listens on in its container."
+  default     = 8000
+}
+
+variable "certificate_arn" {
+  type        = string
+  description = "ACM certificate ARN for the HTTPS listener. Set by the pipeline with -var; empty means the service is not reachable."
+  default     = ""
+}
+
+variable "database_instance_class" {
+  type        = string
+  description = "Aurora instance class."
+}
+
+variable "database_instance_count" {
+  type        = number
+  description = "Number of Aurora instances."
+}
+
+variable "backup_retention_days" {
+  type        = number
+  description = "Aurora automated backup retention in days."
+}
+
+variable "deletion_protection" {
+  type        = bool
+  description = "Deletion protection for the load balancer, database and user pool. True in prod."
 }
 
 variable "image_tag" {
